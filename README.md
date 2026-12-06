@@ -1,46 +1,24 @@
 # FISISMonitor
 
-FISIS (금융감독원 금융정보시스템) 데이터 모니터링 도구
+금융감독원 금융통계정보시스템(FISIS)의 분기별 데이터 신규 등록을 확인하고 ntfy.sh로 알립니다. 기존 조회 대상(`accountCd=A`, `financeCd=0010635`, `listNo=SI021`, `term=Q`)과 기본 ntfy 토픽(`stock-info`)을 유지합니다.
 
-## 기능
+## 실행
 
-- FISIS API를 통해 금융 데이터 모니터링
-- 새로운 데이터 감지 시 ntfy.sh로 알림 전송
-- GitHub Action을 통한 자동화 실행 (1시간 간격)
-- Self keep alive 기능으로 GitHub Action 비활성화 방지
+- GitHub Actions: 매시 17분과 47분(UTC/KST 모두 분은 동일)에 예약 실행, Actions 화면에서 수동 실행 가능. GitHub 예약 실행의 지연/누락은 보장할 수 없습니다.
+- GitHub Secrets에 `FISIS_API_KEY` 등록. 로컬에서는 `.env`에 같은 키를 설정합니다. 키를 코드나 로그에 기록하지 않습니다.
+- 로컬 설치: `pip install -r requirements.txt`
+- 테스트(실제 API/ntfy 호출 없음): `python -m unittest -v`
+- 실제 모니터 실행: `python main.py`
 
-## 설정 방법
+## 상태와 장애 복구
 
-1. **API 키 설정**:
-   - `.env` 파일에 FISIS API 키를 설정합니다:
-     ```
-     FISIS_API_KEY=your_api_key_here
-     ```
-   - `.env` 파일은 `.gitignore`에 포함되어 있으므로 안전하게 관리됩니다.
+- `monitor_state.json`: 최초 신규 데이터 발견 시 생성되는 권위 있는 상태 파일. `checkpoint`는 연속으로 알림이 수락된 마지막 분기, `delivered`는 그 이후 이미 수락된 분기, `pending`은 전송 대기 중인 분기별 메시지입니다.
+- `last_month.txt`: 기존 값(202606)을 초기 기준월로 그대로 사용하고 이후에는 checkpoint의 호환용 사본으로 저장합니다. 기존 기준월 이전의 과거 누락은 별도 확인이 필요합니다.
+- `err_cd=000` 및 정상적인 빈 배열만 NO_DATA로 처리합니다. 확인되지 않은 응답 코드는 오류로 처리하며, 오류나 미등록으로 인해 분기를 건너뛰지 않습니다. 응답 명세 확인 후 필요하면 명시적인 미등록 코드만 추가할 수 있습니다.
+- HTTP 408/429/5xx 및 연결 오류는 최대 3회(1초, 2초 간격) 시도합니다. 그 외 HTTP 오류, API 오류 코드, 비정상 JSON은 실패로 표시하고 다음 실행에 재확인합니다.
+- 신규 데이터는 전송 전에 로컬 상태에 대기 메시지를 기록하고, ntfy HTTP 2xx 수락 후에만 완료 처리합니다. 이후 더 최신 분기가 먼저 등록되더라도 미처리 분기는 계속 조회합니다.
+- 모니터 단계가 일부 실패해도 상태 저장 단계가 실행되며, 실패한 실행은 Actions에서 실패로 남습니다. 동시 실행은 직렬화하며 상태 커밋은 강제 push하지 않습니다.
+- `keep_alive.txt`는 성공한 실행만 기록합니다. 2시간 이상 성공 실행이 없으면 복구 실행 시 Actions 로그에 경고합니다. 미실행 중에 즉시 경고를 받으려면 독립적인 외부 heartbeat 감시가 필요합니다.
+- 전송 보장은 at-least-once 방식입니다. ntfy가 수락한 뒤 응답이 유실되거나 GitHub 상태 push 전에 러너가 종료되면 재전송이 발생할 수 있습니다. 메시지에 분기별 고정 알림 ID를 포함합니다. HTTP 2xx는 서버 수락이며 단말 표시 자체를 보장하지 않습니다. 공개 저장소의 상태 파일에는 공개 통계에서 생성한 대기 메시지가 기록될 수 있습니다.
 
-2. **의존성 설치**:
-   ```
-   pip install -r requirements.txt
-   ```
-
-3. **GitHub Action 설정**:
-   - GitHub 저장소의 Settings > Secrets > Actions에서 `FISIS_API_KEY`를 추가합니다.
-   - `.github/workflows/monitor.yml` 파일이 자동으로 실행됩니다.
-
-## 실행 방법
-
-### 로컬 실행
-```
-python main.py
-```
-
-## GitHub Action
-
-- 매시간 7분에 자동 실행됩니다.
-- 12개월 치 데이터를 확인합니다.
-- 새로운 데이터가 감지되면 ntfy.sh/stock-info로 알림을 전송합니다.
-
-## 주의사항
-
-- API 키는 절대 코드에 노출되지 않도록 주의하세요.
-- ntfy.sh 토픽은 필요에 따라 변경할 수 있습니다.
+예약 실행 자체는 GitHub의 서비스 상태에 의존합니다. 엄격한 시간 SLA가 필요하면 독립 스케줄러를 통해 workflow_dispatch를 호출하는 방식을 추가해야 합니다.

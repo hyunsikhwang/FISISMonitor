@@ -18,6 +18,7 @@ LAST_MONTH_FILE = Path('last_month.txt')
 STATE_FILE = Path('monitor_state.json')
 KEEP_ALIVE_FILE = Path('keep_alive.txt')
 KST = timezone(timedelta(hours=9))
+FISIS_RETRY_DELAYS = (5, 15, 30, 60)
 
 
 class MonitorError(Exception):
@@ -87,8 +88,8 @@ def save_state(state):
     atomic_write(LAST_MONTH_FILE, state['checkpoint'] + '\n')
 
 
-def request_with_retry(method, url, **kwargs):
-    for attempt in range(3):
+def request_with_retry(method, url, *, retry_delays=(1, 2), **kwargs):
+    for delay in (*retry_delays, None):
         try:
             response = method(url, **kwargs)
         except requests.exceptions.RequestException as exc:
@@ -101,9 +102,9 @@ def request_with_retry(method, url, **kwargs):
             reason = f'HTTP {code}'
             if code not in (408, 429) and not 500 <= code < 600:
                 raise MonitorError(reason)
-        if attempt < 2:
-            time.sleep(2 ** attempt)
-    raise MonitorError(f'{reason} (3 attempts)')
+        if delay is None:
+            raise MonitorError(f'{reason} ({len(retry_delays) + 1} attempts)')
+        time.sleep(delay)
 
 
 def classify_response(data):
@@ -127,7 +128,8 @@ def call_fisis_api(month):
     params = {'auth': API_KEY, 'accountCd': 'A', 'financeCd': '0010635',
               'listNo': 'SI021', 'lang': 'kr', 'term': 'Q',
               'startBaseMm': month, 'endBaseMm': month}
-    response = request_with_retry(requests.get, BASE_URL, params=params, timeout=15)
+    response = request_with_retry(requests.get, BASE_URL, params=params, timeout=15,
+                                  retry_delays=FISIS_RETRY_DELAYS)
     try:
         data = response.json()
     except ValueError:
@@ -192,6 +194,7 @@ def monitor_fisis_data():
     for month in months:
         if month <= state['checkpoint'] or month in state['delivered']:
             continue
+        operation = 'FISIS lookup'
         try:
             if month not in state['pending']:
                 rows = call_fisis_api(month)
@@ -201,9 +204,10 @@ def monitor_fisis_data():
                 state['pending'][month] = notification_message(month, rows)
                 save_state(state)
                 print(f'{month}: DATA, notification pending')
+            operation = 'ntfy notification'
             send_ntfy_notification(month, state['pending'][month])
         except MonitorError as exc:
-            print(f'::error::{month}: {exc}')
+            print(f'::error::{month}: {operation}: {exc}')
             errors.append(month)
             continue
         del state['pending'][month]

@@ -1,9 +1,11 @@
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import requests
 import main
@@ -61,6 +63,31 @@ class MonitorTests(unittest.TestCase):
         with self.assertRaises(main.MonitorError):
             main.request_with_retry(method, 'https://example.invalid')
         method.assert_called_once()
+
+    def test_fisis_recovers_after_three_connection_timeouts(self):
+        response = Mock(status_code=200)
+        response.json.return_value = {'result': {'err_cd': '000', 'list': ROWS}}
+        with patch.object(main.requests, 'get', side_effect=[
+            requests.ConnectTimeout(), requests.ConnectTimeout(), requests.ConnectTimeout(), response,
+        ]) as get, patch.object(main.time, 'sleep') as sleep:
+            self.assertEqual(main.call_fisis_api('202609'), ROWS)
+        self.assertEqual(get.call_count, 4)
+        self.assertEqual(sleep.call_args_list, [call(5), call(15), call(30)])
+
+    def test_fisis_connection_exhaustion_remains_a_failure(self):
+        output = StringIO()
+        with patch.object(main, 'get_kst_now', return_value=datetime(2026, 11, 1, tzinfo=main.KST)), \
+                patch.object(main.requests, 'get', side_effect=requests.ConnectTimeout()) as get, \
+                patch.object(main.time, 'sleep') as sleep, \
+                patch.object(main, 'send_ntfy_notification') as send, redirect_stdout(output):
+            with self.assertRaisesRegex(main.MonitorError, 'Unresolved checks/notifications: 202609'):
+                main.monitor_fisis_data()
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual(sleep.call_args_list, [call(5), call(15), call(30), call(60)])
+        self.assertIn('::error::202609: FISIS lookup: ConnectTimeout (5 attempts)', output.getvalue())
+        send.assert_not_called()
+        self.assertEqual(main.load_state()['checkpoint'], '202606')
+        self.assertFalse(self.state.exists())
 
     def test_missing_key(self):
         with patch.object(main, 'API_KEY', None), patch.object(main.requests, 'get') as get:
